@@ -1,133 +1,51 @@
-const $ = s => document.querySelector(s);
-let modules=[], currentModule=null, currentRows=[], currentDefinition=null, editing=null, queries=[], selectedQuery=null;
-
-async function api(url, options={}) {
-  const res=await fetch(url,{headers:{"Content-Type":"application/json"},...options});
-  const data=await res.json().catch(()=>({message:"Invalid server response"}));
-  if(!res.ok) throw new Error(data.message||"Request failed");
-  return data;
+'use strict';
+const $=s=>document.querySelector(s), content=$('#content'), modal=$('#modal'), form=$('#record-form');
+const icons={pharmaceutical_company:'▣',drug:'✚',pharmacy:'⌂',doctor:'♙',patient:'◉',sells:'₹',contract:'▧',prescription:'☷'};
+let modules=[], current='dashboard', loadId=0, rows=[], sort=null, filter='', activeQuery=null, queryList=[], queryGroup='All', lastResults=[];
+const esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const pretty=s=>String(s).replaceAll('_',' ');
+const money=x=>'₹'+Number(x||0).toLocaleString('en-IN',{maximumFractionDigits:2,minimumFractionDigits:2});
+const num=x=>Number(x||0).toLocaleString('en-IN');
+async function api(path, options={}){
+ let response;
+ try{response=await fetch('/api'+path,{...options,headers:{'Content-Type':'application/json',...(options.headers||{})}})}catch(e){throw Error('Cannot reach the backend server.')}
+ const json=await response.json().catch(()=>({message:'Server returned an invalid response.'}));
+ if(!response.ok)throw Error(json.message||'Request failed');return json;
 }
-function showNotice(message,type="success"){const n=$("#notice");n.textContent=message;n.className=`notice ${type}`;setTimeout(()=>n.classList.add("hidden"),5000)}
-function titleCase(s){return s.replaceAll("_"," ").replace(/\b\w/g,c=>c.toUpperCase())}
-async function init(){
-  try{
-    const health=await api("/api/health");
-    $(".db-pill").innerHTML=`<i></i> Connected: ${health.db}`;
-    modules=await api("/api/modules");
-    $("#moduleNav").innerHTML=modules.map(m=>`<button class="nav" data-module="${m.key}">▧ <span>${m.label}</span></button>`).join("");
-    document.querySelectorAll("[data-page]").forEach(b=>b.addEventListener("click",()=>navigate(b.dataset.page)));
-    document.querySelectorAll("[data-module]").forEach(b=>b.addEventListener("click",()=>openModule(b.dataset.module)));
-    document.querySelectorAll("[data-go]").forEach(b=>b.addEventListener("click",()=>openModule(b.dataset.go)));
-    $("#refreshDashboard").onclick=loadDashboard;
-    $("#addRecord").onclick=()=>openForm();
-    $("#searchBox").oninput=renderRows;
-    $("#closeModal").onclick=closeForm;$("#cancelModal").onclick=closeForm;
-    $("#recordForm").onsubmit=saveForm;
-    await loadDashboard();
-  }catch(e){showNotice("Cannot connect to MySQL: "+e.message+". Check .env and run the SQL setup script.","error");}
+function toast(msg,bad=false){const e=$('#toast');e.textContent=msg;e.classList.toggle('bad',bad);e.hidden=false;clearTimeout(toast.t);toast.t=setTimeout(()=>e.hidden=true,4500)}
+function notice(msg){return '<div class="notice error">'+esc(msg)+'</div>'}
+function head(title,subtitle,actions=''){return '<div class="head"><div><div class="eyebrow">Pharmacy database management</div><h1>'+esc(title)+'</h1><p>'+esc(subtitle)+'</p></div><div class="toolbar">'+actions+'</div></div>'}
+function panel(title,html){return '<section class="panel"><div class="panel-head"><h2>'+esc(title)+'</h2></div>'+html+'</section>'}
+function table(data, cols, opts={}){if(!data.length)return '<div class="empty">No records found.</div>';return '<div class="table-wrap"><table><thead><tr>'+cols.map(c=>'<th>'+ (opts.sort?'<button data-sort="'+esc(c)+'">'+esc(pretty(c))+(sort?.col===c?(sort.asc?' ↑':' ↓'):' ↕')+'</button>':esc(pretty(c)))+'</th>').join('')+(opts.actions?'<th>Actions</th>':'')+'</tr></thead><tbody>'+data.map((r,i)=>'<tr>'+cols.map(c=>'<td>'+esc(r[c]===null?'—':r[c]??'—')+'</td>').join('')+(opts.actions?'<td class="actions"><button class="button secondary small" data-edit="'+i+'">Edit</button><button class="button secondary small" data-delete="'+i+'">Delete</button></td>':'')+'</tr>').join('')+'</tbody></table></div>'}
+function showError(e){content.innerHTML=head('Database unavailable','This action requires a live MySQL connection.')+notice(e.message)+'<button class="button" id="retry">Try again</button>';$('#retry').onclick=()=>navigate(current)}
+async function health(){try{let x=await api('/health');$('#conn-dot').className='good';$('#conn-text').textContent='MySQL connected';$('#conn-detail').textContent=x.db||'Database online'}catch(e){$('#conn-dot').className='bad';$('#conn-text').textContent='MySQL unavailable';$('#conn-detail').textContent='Check database settings'}}
+function activate(){document.querySelectorAll('[data-page]').forEach(b=>b.classList.toggle('active',b.dataset.page===current));$('#crumb').textContent=modules.find(m=>m.key===current)?.label||({dashboard:'Overview',queries:'SQL Lab',views:'Database Views',schema:'Schema Explorer'}[current]||current)}
+async function navigate(page){current=page;const id=++loadId;activate();$('#sidebar').classList.remove('open');content.innerHTML='<div class="loading">Loading from server…</div>';try{
+ if(page==='dashboard')await dashboard(id);else if(page==='queries')await queries(id);else if(page==='views')await views(id);else if(page==='schema')await schema(id);else await modulePage(id,page);
+ }catch(e){if(id===loadId)showError(e)}}
+async function dashboard(id){const d=await api('/dashboard');if(id!==loadId)return;const s=d.summary||{}, bar=(a,lab,v,format)=>{const max=Math.max(1,...a.map(x=>Number(x[v])));return a.map(x=>'<div class="bar-row"><span>'+esc(x[lab])+'</span><div class="bar"><i style="width:'+Math.min(100,Number(x[v])/max*100)+'%"></i></div><strong>'+format(x[v])+'</strong></div>').join('')||'<p>No records yet.</p>'};let kpis=[['Total prescriptions',num(d.counts.prescription),'Prescription records'],['Average drug price',money(s.avg_price),'Across all price listings'],['Prescribed units',num(s.total_units),'Quantity recorded'],['Current contracts',num(s.active_contracts),'Not past end date']];let recent=(d.recent||[]).map(r=>({Prescription_ID:r.Prescription_ID,Doctor:r.Doctor_Name,Patient:r.Patient_Name,Drug:r.Trade_Name,Quantity:r.Quantity,Date:r.Prescription_Date,Estimated_cost:r.Unit_Price==null?'—':money(r.Quantity*r.Unit_Price)}));let contracts=(d.activeContracts||[]).map(r=>({Company:r.Company_Name,Pharmacy:r.Pharmacy_Name,End_date:r.End_Date,Days_remaining:r.Days_Remaining,Supervisor:r.Supervisor}));
+ content.innerHTML=head('Overview','Live records, operational summary and relational database insights.')+'<div class="grid kpis">'+kpis.map(k=>'<div class="kpi"><div class="label">'+esc(k[0])+'</div><div class="value">'+esc(k[1])+'</div><div class="sub">'+esc(k[2])+'</div></div>').join('')+'</div>'+
+ panel('Database tables','<div class="panel-body grid modules-grid">'+modules.map(m=>'<button class="module-card" data-page="'+m.key+'"><span>'+esc(m.shortLabel)+'</span><strong>'+num(d.counts[m.key])+'</strong><small>Manage records</small></button>').join('')+'</div>')+
+ '<div class="two">'+panel('Total listed value by pharmacy','<div class="panel-body">'+bar(d.pharmacyStats,'Pharmacy_Name','Total_Value',money)+'</div>')+panel('Most prescribed drugs','<div class="panel-body">'+bar(d.topDrugs,'Trade_Name','Total_Quantity',num)+'</div>')+'</div>'+panel('Recent prescriptions',table(recent,['Prescription_ID','Doctor','Patient','Drug','Quantity','Date','Estimated_cost']))+panel('Contract expiry dates',table(contracts,['Company','Pharmacy','End_date','Days_remaining','Supervisor']));
 }
-function navigate(page){
-  $("#dashboardPage").classList.toggle("hidden",page!=="dashboard");
-  $("#dataPage").classList.toggle("hidden",page!=="data");
-  $("#sqlPage").classList.toggle("hidden",page!=="sql");
-  document.querySelectorAll(".nav").forEach(b=>b.classList.toggle("active",b.dataset.page===page || (page==="data"&&b.dataset.module===currentModule)));
-  $("#pageTitle").textContent=page==="dashboard"?"Dashboard":page==="sql"?"SQL Lab":(modules.find(m=>m.key===currentModule)?.label||"Records");
-  if(page==="sql")loadQueries();
-}
-async function loadDashboard(){
-  try{
-    const d=await api("/api/dashboard");
-    const labels={pharmaceutical_company:"Companies",drug:"Drugs",pharmacy:"Pharmacies",doctor:"Doctors",patient:"Patients",sells:"Drug price entries",contract:"Contracts",prescription:"Prescriptions"};
-    $("#stats").innerHTML=Object.entries(labels).map(([k,v],i)=>`<div class="stat"><div class="stat-top"><span>${v}</span><span class="stat-icon">${["▣","✚","⌂","⚕","♙","₹","▤","▧"][i]}</span></div><strong>${d.counts[k]??0}</strong></div>`).join("");
-    $("#recentRows").innerHTML=d.recent.length?d.recent.map(r=>`<tr><td>${r.Prescription_ID}</td><td>${esc(r.Doctor_Name)}</td><td>${esc(r.Patient_Name)}</td><td>${esc(r.Trade_Name)}</td><td>${r.Quantity}</td><td>${fmtDate(r.Prescription_Date)}</td></tr>`).join(""):`<tr><td colspan="6" class="empty">No prescriptions yet.</td></tr>`;
-  }catch(e){showNotice(e.message,"error")}
-}
-async function openModule(key){
-  currentModule=key;navigate("data");$("#pageTitle").textContent=modules.find(m=>m.key===key)?.label||"Records";
-  $("#moduleHeading").textContent=$("#pageTitle").textContent;$("#moduleDescription").textContent="Add, view, edit and delete database records.";
-  $("#searchBox").value="";
-  try{const d=await api(`/api/data/${key}`);currentRows=d.rows;currentDefinition=d.definition;renderRows();}
-  catch(e){showNotice(e.message,"error")}
-}
-function renderRows(){
-  const q=($("#searchBox").value||"").toLowerCase();
-  const cols=currentDefinition?.columns||[];
-  $("#dataHead").innerHTML=`<tr>${cols.map(c=>`<th>${titleCase(c)}</th>`).join("")}<th>Actions</th></tr>`;
-  const rows=currentRows.filter(r=>JSON.stringify(r).toLowerCase().includes(q));
-  $("#recordCount").textContent=`${rows.length} record(s)`;
-  $("#dataRows").innerHTML=rows.length?rows.map((r,i)=>`<tr>${cols.map(c=>`<td>${esc(r[c]??"")}</td>`).join("")}<td><div class="actions"><button class="small-btn" data-edit="${i}">Edit</button><button class="small-btn delete" data-delete="${i}">Delete</button></div></td></tr>`).join(""):`<tr><td colspan="${cols.length+1}" class="empty">No records found.</td></tr>`;
-  $("#dataRows").querySelectorAll("[data-edit]").forEach(b=>b.onclick=()=>openForm(rows[Number(b.dataset.edit)]));
-  $("#dataRows").querySelectorAll("[data-delete]").forEach(b=>b.onclick=()=>deleteRow(rows[Number(b.dataset.delete)]));
-}
-function openForm(row=null){
-  editing=row?{...row}:null;
-  $("#modalTitle").textContent=row?"Edit record":"Add record";
-  $("#formFields").innerHTML=currentDefinition.fields.map(([name,label,type])=>{
-    const isPK=currentDefinition.pk.includes(name);
-    const value=row?.[name]??"";
-    return `<div class="field"><label>${label}${isPK?" (key)":""}</label><input name="${name}" type="${type}" value="${esc(value)}" ${row&&isPK?"readonly":""} ${!row&&isPK?"required":""}></div>`;
-  }).join("");
-  $("#recordModal").classList.remove("hidden");
-}
-function closeForm(){$("#recordModal").classList.add("hidden");editing=null}
-async function saveForm(e){
-  e.preventDefault();
-  const values=Object.fromEntries(new FormData(e.target).entries());
-  try{
-    if(editing){
-      const key=Object.fromEntries(currentDefinition.pk.map(k=>[k,editing[k]]));
-      await api(`/api/data/${currentModule}`,{method:"PUT",body:JSON.stringify({key,values})});
-      showNotice("Record updated successfully.");
-    }else{
-      await api(`/api/data/${currentModule}`,{method:"POST",body:JSON.stringify(values)});
-      showNotice("Record added successfully.");
-    }
-    closeForm();await openModule(currentModule);await loadDashboard();
-  }catch(err){showNotice(err.message,"error")}
-}
-async function deleteRow(row){
-  if(!confirm("Delete this record? Related records may prevent deletion because of foreign-key constraints."))return;
-  const key=Object.fromEntries(currentDefinition.pk.map(k=>[k,row[k]]));
-  try{await api(`/api/data/${currentModule}`,{method:"DELETE",body:JSON.stringify(key)});showNotice("Record deleted.");await openModule(currentModule);await loadDashboard();}
-  catch(e){showNotice(e.message,"error")}
-}
-async function loadQueries(){
-  if(queries.length)return;
-  try{
-    queries=await api("/api/queries");
-    let html="",last="";
-    for(const q of queries){if(q.category!==last){html+=`<div class="query-category">${esc(q.category)}</div>`;last=q.category}
-      html+=`<button class="query-item" data-query="${q.id}"><b>${esc(q.title)}</b><span>${esc(q.category)}</span></button>`}
-    $("#queryList").innerHTML=html;
-    $("#queryList").querySelectorAll("[data-query]").forEach(b=>b.onclick=()=>selectQuery(b.dataset.query));
-  }catch(e){showNotice(e.message,"error")}
-}
-async function selectQuery(id){
-  selectedQuery=id;const q=queries.find(x=>x.id===id);
-  const full=await api("/api/query-meta/"+id).catch(()=>null);
-  $("#queryTitle").textContent=q.title;$("#queryCode").textContent=full?.sql||"Query is ready to run using the server-side query library.";
-  $("#runQuery").disabled=false;$("#queryStatus").textContent=q.category;
-  $("#queryList").querySelectorAll(".query-item").forEach(b=>b.classList.toggle("selected",b.dataset.query===id));
-  // Load the exact SQL text through the safe catalog detail endpoint.
-  try{const meta=await api(`/api/query/${id}`);$("#queryCode").textContent=meta.sql;}catch(_){}
-}
-$("#runQuery").onclick=async()=>{
-  if(!selectedQuery)return;
-  $("#runQuery").disabled=true;$("#queryStatus").textContent="Running...";
-  try{
-    const r=await api(`/api/queries/${selectedQuery}/run`,{method:"POST",body:"{}"});
-    $("#queryCode").textContent=r.sql||$("#queryCode").textContent;
-    const rows=r.rows||[];
-    if(rows.length){
-      const cols=Object.keys(rows[0]);
-      $("#resultHead").innerHTML=`<tr>${cols.map(c=>`<th>${esc(c)}</th>`).join("")}</tr>`;
-      $("#resultRows").innerHTML=rows.map(row=>`<tr>${cols.map(c=>`<td>${esc(row[c]??"")}</td>`).join("")}</tr>`).join("");
-    }else{$("#resultHead").innerHTML="";$("#resultRows").innerHTML=`<tr><td class="empty">${esc(r.message||"Statement executed. No rows returned.")}</td></tr>`}
-    $("#resultCount").textContent=r.message||`${rows.length} row(s)`;
-    $("#queryStatus").textContent="Completed";
-  }catch(e){$("#queryStatus").textContent="Failed";showNotice(e.message,"error")}
-  finally{$("#runQuery").disabled=false}
-};
-function esc(v){return String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
-function fmtDate(v){if(!v)return"";return new Date(v).toLocaleDateString("en-IN")}
-init();
+let shownRows=[];
+async function modulePage(id,key){const m=modules.find(x=>x.key===key);if(!m)throw Error('Unknown table');let d=await api('/data/'+key);if(id!==loadId)return;rows=d.rows;sort=null;filter='';content.innerHTML=head(m.label,m.description,'<button class="button secondary" id="export">Export CSV</button><button class="button" id="add">+ Add record</button>')+'<section class="panel"><div class="panel-head"><div><h2>'+esc(m.table)+'</h2><span class="meta" id="count"></span></div><input class="search" id="search" placeholder="Search records" aria-label="Search records"></div><div id="records"></div></section>';$('#search').oninput=e=>{filter=e.target.value.toLowerCase();drawRecords(m)};$('#export').onclick=()=>window.location.href='/api/data/'+key+'/export';$('#add').onclick=()=>editRecord(m,null);drawRecords(m)}
+function drawRecords(m){shownRows=rows.filter(r=>m.columns.some(c=>String(r[c]??'').toLowerCase().includes(filter)));if(sort)shownRows.sort((a,b)=>{let x=a[sort.col],y=b[sort.col],v=typeof x==='number'&&typeof y==='number'?x-y:String(x??'').localeCompare(String(y??''),undefined,{numeric:true});return sort.asc?v:-v});$('#count').textContent=shownRows.length+' of '+rows.length+' records';$('#records').innerHTML=shownRows.length?table(shownRows,m.columns,{actions:true,sort:true}):'<div class="empty">No matching records.</div>';$('#records').onclick=e=>{let b=e.target.closest('button');if(!b)return;if(b.dataset.sort){sort={col:b.dataset.sort,asc:sort?.col===b.dataset.sort?!sort.asc:true};drawRecords(m)}else if(b.dataset.edit!==undefined)editRecord(m,shownRows[+b.dataset.edit]);else if(b.dataset.delete!==undefined)deleteRecord(m,shownRows[+b.dataset.delete])}}
+async function editRecord(m,row){try{
+ const needs=m.fields.some(f=>f.type==='select'||f.type==='drug-select'), options=needs?await api('/options'):{};
+ const fields=m.fields.filter(f=>f.type!=='hidden');
+ function input(f){const disabled=!!row&&(m.pk.includes(f.name)||(f.type==='drug-select'&&m.pk.includes('Trade_Name')));let value=f.type==='drug-select'?row?row.Company_Name+'|||'+row.Trade_Name:'':row?.[f.name]??'';let base=' name="'+esc(f.name)+'" id="f-'+esc(f.name)+'" '+(f.required?'required ':'')+(disabled?'disabled ':'');if(f.type==='select'||f.type==='drug-select'){let items=f.type==='drug-select'?options.drugs:options[f.source];return '<select'+base+'><option value="">Select…</option>'+items.map(o=>'<option value="'+esc(o.value)+'" '+(String(o.value)===String(value)?'selected':'')+'>'+esc(o.label)+'</option>').join('')+'</select>'}
+ return '<input'+base+' type="'+esc(f.type)+'" value="'+esc(value)+'" placeholder="'+esc(f.placeholder||'')+'" '+(f.min!==undefined?'min="'+esc(f.min)+'" ':'')+(f.max!==undefined?'max="'+esc(f.max)+'" ':'')+(f.step!==undefined?'step="'+esc(f.step)+'" ':'')+'>'}
+ $('#modal-content').innerHTML='<div class="modal-head"><h2>'+(row?'Edit':'Add')+' '+esc(m.shortLabel)+'</h2><button type="button" data-close aria-label="Close">×</button></div>'+(row?'<p class="meta">Primary key fields cannot be changed.</p>':'')+'<div class="form-grid">'+fields.map(f=>'<div class="field"><label for="f-'+esc(f.name)+'">'+esc(f.label)+(f.required?' *':'')+'</label>'+input(f)+'</div>').join('')+'</div><div id="form-error"></div><div class="modal-actions"><button class="button secondary" type="button" data-close>Cancel</button><button class="button" type="submit">Save record</button></div>';
+ modal.showModal();form.onsubmit=async e=>{e.preventDefault();let v={};for(let f of fields){let el=form.elements.namedItem(f.name);if(el.disabled)continue;if(f.type==='drug-select'){const o=options.drugs.find(x=>x.value===el.value);if(!o){$('#form-error').innerHTML=notice('Choose a valid drug.');return}v.Company_Name=o.company;v.Trade_Name=o.trade}else v[f.name]=f.type==='number'?Number(el.value):el.value}
+ const button=form.querySelector('[type=submit]');button.disabled=true;try{let payload=row?{key:Object.fromEntries(m.pk.map(k=>[k,row[k]])),values:v}:v;await api('/data/'+m.key,{method:row?'PUT':'POST',body:JSON.stringify(payload)});modal.close();toast('Record saved to MySQL');navigate(m.key)}catch(err){$('#form-error').innerHTML=notice(err.message)}finally{button.disabled=false}};
+ }catch(e){toast(e.message,true)}}
+function deleteRecord(m,row){let keys=m.pk.map(k=>pretty(k)+': '+row[k]).join(' · ');$('#modal-content').innerHTML='<div class="modal-head"><h2>Delete record?</h2><button type="button" data-close>×</button></div><p>'+esc(keys)+'</p><p>This removes the record from MySQL. Foreign-key constraints may prevent deletion.</p><div id="form-error"></div><div class="modal-actions"><button type="button" class="button secondary" data-close>Cancel</button><button type="submit" class="button danger">Delete record</button></div>';modal.showModal();form.onsubmit=async e=>{e.preventDefault();let b=form.querySelector('[type=submit]');b.disabled=true;try{await api('/data/'+m.key,{method:'DELETE',body:JSON.stringify(Object.fromEntries(m.pk.map(k=>[k,row[k]])))});modal.close();toast('Record deleted');navigate(m.key)}catch(err){$('#form-error').innerHTML=notice(err.message)}finally{b.disabled=false}}}
+function downloadCsv(r,name){if(!r.length){toast('No rows to export',true);return}let c=Object.keys(r[0]),cell=x=>'"'+String(x??'').replace(/^[=+@-]/,"'$&").replaceAll('"','""')+'"';let blob=new Blob([[c.map(cell).join(','),...r.map(x=>c.map(k=>cell(x[k])).join(','))].join('\r\n')],{type:'text/csv'});let a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name+'.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)}
+async function queries(id){queryList=await api('/queries');if(id!==loadId)return;queryGroup='All';activeQuery=null;content.innerHTML=head('SQL Lab','Execute the 19 predefined MySQL statements and inspect actual query results.')+'<div class="query-layout"><div><input id="query-search" class="search" placeholder="Search SQL exercises" aria-label="Search SQL exercises"><div class="filters" id="query-filters"></div><div class="panel query-list" id="query-list"></div></div><div id="query-detail"><div class="panel panel-body">Select an exercise to view its SQL statement.</div></div></div>';$('#query-search').oninput=drawQueries;drawQueries();if(queryList.length)selectQuery(queryList[0].id)}
+function drawQueries(){let groups=['All',...new Set(queryList.map(q=>q.group))];$('#query-filters').innerHTML=groups.map(g=>'<button class="filter '+(queryGroup===g?'selected':'')+'" data-group="'+esc(g)+'">'+esc(g)+'</button>').join('');$('#query-filters').onclick=e=>{let b=e.target.closest('[data-group]');if(b){queryGroup=b.dataset.group;drawQueries()}};let f=$('#query-search').value.toLowerCase();$('#query-list').innerHTML=queryList.filter(q=>(queryGroup==='All'||q.group===queryGroup)&&(q.title+' '+q.description).toLowerCase().includes(f)).map(q=>'<button data-query="'+q.id+'" class="query-card '+(activeQuery===q.id?'selected':'')+'"><strong>'+esc(q.title)+'</strong><small>'+esc(q.category)+'</small></button>').join('')||'<div class="empty">No matching queries.</div>';$('#query-list').onclick=e=>{let b=e.target.closest('[data-query]');if(b)selectQuery(b.dataset.query)}}
+async function selectQuery(id){activeQuery=id;drawQueries();let page=loadId;try{let q=await api('/query/'+id);if(page!==loadId||activeQuery!==id)return;$('#query-detail').innerHTML='<section class="panel"><div class="panel-head"><h2>'+esc(q.title)+'</h2><span class="pill">'+esc(q.category)+'</span></div><div class="panel-body"><p>'+esc(q.description)+'</p><pre class="code">'+esc(q.sql)+'</pre><div class="toolbar"><button class="button" id="run-query">Run SQL</button><button class="button secondary" id="copy-query">Copy SQL</button></div></div></section><div id="query-result"></div>';$('#copy-query').onclick=()=>navigator.clipboard.writeText(q.sql).then(()=>toast('SQL copied')).catch(()=>toast('Clipboard unavailable',true));$('#run-query').onclick=async()=>{let b=$('#run-query');b.disabled=true;$('#query-result').innerHTML='<div class="loading">Executing SQL on MySQL…</div>';try{let result=await api('/queries/'+id+'/run',{method:'POST'});if(page!==loadId||activeQuery!==id)return;lastResults=result.rows;$('#query-result').innerHTML='<section class="panel"><div class="panel-head"><div><h2>Query result</h2><span class="meta">'+esc(result.message)+' · '+esc(result.elapsedMs)+' ms</span></div><button class="button secondary" id="result-export">Export CSV</button></div>'+table(result.rows,Object.keys(result.rows[0]||{}))+'</section>';$('#result-export').onclick=()=>downloadCsv(lastResults,id)}catch(e){if(page===loadId&&activeQuery===id)$('#query-result').innerHTML=notice(e.message)}finally{b.disabled=false}}}catch(e){if(page===loadId)$('#query-detail').innerHTML=notice(e.message)}}
+async function views(id){let data=await api('/views');if(id!==loadId)return;content.innerHTML=head('Database Views','Inspect the two stored MySQL views derived from the underlying tables.')+'<div class="two">'+data.map(v=>'<div class="panel"><div class="panel-head"><h2>'+esc(v.title)+'</h2><span class="pill">'+esc(v.type)+'</span></div><div class="panel-body"><p>'+esc(v.description)+'</p><p><strong>'+num(v.count)+'</strong> rows</p><pre class="code">'+esc(v.sql)+'</pre><button class="button" data-view="'+esc(v.key)+'">Load view</button></div></div>').join('')+'</div><div id="view-result"></div>';content.onclick=async e=>{let b=e.target.closest('[data-view]');if(!b||current!=='views')return;try{let v=await api('/views/'+b.dataset.view);if(id!==loadId)return;$('#view-result').innerHTML=panel(v.title,table(v.rows,Object.keys(v.rows[0]||{})));}catch(err){if(id===loadId)$('#view-result').innerHTML=notice(err.message)}}}
+async function schema(id){let d=await api('/schema');if(id!==loadId)return;let relations=d.relationships.map(r=>({From:r.TABLE_NAME,Column:r.COLUMN_NAME,References:r.REFERENCED_TABLE_NAME,Referenced_key:r.REFERENCED_COLUMN_NAME}));content.innerHTML=head('Schema Explorer','Live table metadata and foreign-key relationships from MySQL INFORMATION_SCHEMA.')+'<section class="panel"><div class="panel-head"><h2>'+esc(d.database)+'</h2><span class="meta">'+d.tables.length+' tables · '+d.relationships.length+' foreign-key columns</span></div><div class="panel-body schema-grid">'+d.tables.map(t=>'<div class="schema-table"><h3>'+esc(t.name)+' <span class="pill">'+num(t.count)+' rows</span></h3>'+t.columns.map(c=>'<div class="schema-col"><div><strong>'+esc(c.name)+'</strong>'+(c.isPk?'<span class="pill key">PK</span>':'')+(c.fk?'<span class="pill fk">FK</span>':'')+'<div><small>'+esc(c.type)+'</small></div></div><small>'+esc(c.nullable?'NULL':'NOT NULL')+'</small></div>').join('')+'</div>').join('')+'</div></section>'+panel('Foreign key relationships',table(relations,['From','Column','References','Referenced_key']))}
+document.addEventListener('click',e=>{let p=e.target.closest('[data-page]');if(p)navigate(p.dataset.page);if(e.target.closest('[data-close]'))modal.close()});$('#menu').onclick=()=>$('#sidebar').classList.toggle('open');$('#refresh').onclick=()=>{health();navigate(current)};
+(async()=>{health();try{modules=await api('/modules');$('#modules-nav').innerHTML=modules.map(m=>'<button data-page="'+esc(m.key)+'" class="nav"><span>'+icons[m.key]+'</span>'+esc(m.shortLabel)+'</button>').join('');navigate('dashboard')}catch(e){showError(e)}})();
